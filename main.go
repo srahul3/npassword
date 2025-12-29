@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
+	"github.com/gorilla/websocket"
 	"go.bug.st/serial"
 )
 
@@ -26,9 +28,22 @@ type App struct {
 	mu         sync.RWMutex
 	serialPort serial.Port
 	devicePath string
+	clients    map[*websocket.Conn]bool
+	clientsMu  sync.RWMutex
+	stopReader chan bool
+	isReading  bool
 }
 
-var app = &App{}
+var app = &App{
+	clients:    make(map[*websocket.Conn]bool),
+	stopReader: make(chan bool),
+}
+
+var upgrader = websocket.Upgrader{
+	CheckOrigin: func(r *http.Request) bool {
+		return true // Allow all origins for local development
+	},
+}
 
 func main() {
 	http.HandleFunc("/", handleIndex)
@@ -36,6 +51,7 @@ func main() {
 	http.HandleFunc("/api/connect", handleConnect)
 	http.HandleFunc("/api/send", handleSend)
 	http.HandleFunc("/api/disconnect", handleDisconnect)
+	http.HandleFunc("/ws", handleWebSocket)
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -117,6 +133,11 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 	app.serialPort = port
 	app.devicePath = req.DevicePath
 
+	// Start reading from serial port
+	app.stopReader = make(chan bool)
+	app.isReading = true
+	go app.readSerialData()
+
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{
 		"status":  "connected",
@@ -155,10 +176,10 @@ func handleSend(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"status":      "sent",
-		"bytes_sent":  n,
-		"message":     "Data sent successfully",
-		"data":        msg.Data,
+		"status":     "sent",
+		"bytes_sent": n,
+		"message":    "Data sent successfully",
+		"data":       msg.Data,
 	})
 }
 
@@ -171,6 +192,12 @@ func handleDisconnect(w http.ResponseWriter, r *http.Request) {
 	app.mu.Lock()
 	defer app.mu.Unlock()
 
+	// Stop the reader goroutine
+	if app.isReading {
+		app.stopReader <- true
+		app.isReading = false
+	}
+
 	if app.serialPort != nil {
 		app.serialPort.Close()
 		app.serialPort = nil
@@ -182,6 +209,94 @@ func handleDisconnect(w http.ResponseWriter, r *http.Request) {
 		"status":  "disconnected",
 		"message": "Device disconnected successfully",
 	})
+}
+
+func handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Printf("WebSocket upgrade error: %v", err)
+		return
+	}
+	defer conn.Close()
+
+	app.clientsMu.Lock()
+	app.clients[conn] = true
+	app.clientsMu.Unlock()
+
+	log.Println("New WebSocket client connected")
+
+	// Keep connection alive and handle disconnection
+	defer func() {
+		app.clientsMu.Lock()
+		delete(app.clients, conn)
+		app.clientsMu.Unlock()
+		log.Println("WebSocket client disconnected")
+	}()
+
+	// Keep connection open and read messages (ping/pong)
+	for {
+		_, _, err := conn.ReadMessage()
+		if err != nil {
+			break
+		}
+	}
+}
+
+func (a *App) readSerialData() {
+	buf := make([]byte, 128)
+
+	for {
+		select {
+		case <-a.stopReader:
+			log.Println("Stopping serial reader")
+			return
+		default:
+			a.mu.RLock()
+			port := a.serialPort
+			a.mu.RUnlock()
+
+			if port == nil {
+				time.Sleep(100 * time.Millisecond)
+				continue
+			}
+
+			// Set read timeout
+			port.SetReadTimeout(100 * time.Millisecond)
+
+			n, err := port.Read(buf)
+			if err != nil {
+				// Timeout is not a real error, just continue
+				if err.Error() != "timeout" && err.Error() != "EOF" {
+					log.Printf("Serial read error: %v", err)
+				}
+				continue
+			}
+
+			if n > 0 {
+				data := string(buf[:n])
+				log.Printf("Received from serial: %q", data)
+				a.broadcastToClients(data)
+			}
+		}
+	}
+}
+
+func (a *App) broadcastToClients(data string) {
+	a.clientsMu.RLock()
+	defer a.clientsMu.RUnlock()
+
+	message := map[string]string{
+		"type":      "serial_data",
+		"data":      data,
+		"timestamp": time.Now().Format("15:04:05.000"),
+	}
+
+	for client := range a.clients {
+		err := client.WriteJSON(message)
+		if err != nil {
+			log.Printf("WebSocket write error: %v", err)
+		}
+	}
 }
 
 const indexHTML = `
@@ -240,6 +355,7 @@ const indexHTML = `
             margin-bottom: 15px;
             display: flex;
             align-items: center;
+            gap: 10px;
         }
         
         .status-indicator {
@@ -520,6 +636,32 @@ const indexHTML = `
             gap: 10px;
             justify-content: flex-end;
         }
+        
+        .terminal {
+            background: #1e1e1e;
+            color: #00ff00;
+            font-family: 'Courier New', monospace;
+            font-size: 13px;
+            padding: 15px;
+            border-radius: 5px;
+            max-height: 300px;
+            overflow-y: auto;
+            border: 1px solid #333;
+        }
+        
+        .terminal-line {
+            margin-bottom: 4px;
+            word-wrap: break-word;
+        }
+        
+        .terminal-timestamp {
+            color: #888;
+            margin-right: 8px;
+        }
+        
+        .terminal-data {
+            color: #00ff00;
+        }
     </style>
 </head>
 <body>
@@ -559,6 +701,16 @@ const indexHTML = `
             </button>
         </div>
         
+        <div class="section">
+            <div class="section-title">
+                Serial Monitor
+                <button class="btn-secondary" style="margin-left: auto; padding: 6px 12px; font-size: 12px;" onclick="clearTerminal()">Clear</button>
+            </div>
+            <div class="terminal" id="terminal">
+                <div class="terminal-line">Waiting for connection...</div>
+            </div>
+        </div>
+        
         <div class="alert" id="alert"></div>
     </div>
     
@@ -584,11 +736,60 @@ const indexHTML = `
     <script>
         let selectedDevice = null;
         let isConnected = false;
+        let ws = null;
         
         // Load devices on page load
         window.addEventListener('DOMContentLoaded', () => {
             loadDevices();
+            connectWebSocket();
         });
+        
+        function connectWebSocket() {
+            const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            const wsUrl = ` + "`" + `${protocol}//${window.location.host}/ws` + "`" + `;
+            
+            ws = new WebSocket(wsUrl);
+            
+            ws.onopen = function() {
+                console.log('WebSocket connected');
+            };
+            
+            ws.onmessage = function(event) {
+                const message = JSON.parse(event.data);
+                if (message.type === 'serial_data') {
+                    appendToTerminal(message.timestamp, message.data);
+                }
+            };
+            
+            ws.onerror = function(error) {
+                console.error('WebSocket error:', error);
+            };
+            
+            ws.onclose = function() {
+                console.log('WebSocket closed, reconnecting...');
+                setTimeout(connectWebSocket, 2000);
+            };
+        }
+        
+        function appendToTerminal(timestamp, data) {
+            const terminal = document.getElementById('terminal');
+            const line = document.createElement('div');
+            line.className = 'terminal-line';
+            line.innerHTML = ` + "`" + `<span class="terminal-timestamp">[${timestamp}]</span><span class="terminal-data">${escapeHtml(data)}</span>` + "`" + `;
+            terminal.appendChild(line);
+            terminal.scrollTop = terminal.scrollHeight;
+        }
+        
+        function clearTerminal() {
+            const terminal = document.getElementById('terminal');
+            terminal.innerHTML = '<div class="terminal-line">Terminal cleared.</div>';
+        }
+        
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
         
         async function loadDevices() {
             const deviceList = document.getElementById('deviceList');
